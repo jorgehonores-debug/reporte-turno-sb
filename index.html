@@ -1408,10 +1408,10 @@
         </div>
 
         <div class="panel" id="panel-clave-planta" hidden>
-          <h2 class="panel-title">Acceso de planta</h2>
-          <p class="field-hint">Ingresa la clave de planta una sola vez en este teléfono para cargar líderes y dotación.</p>
+          <h2 class="panel-title">PIN de planta</h2>
+          <p class="field-hint">Ingresa el PIN numérico de planta una sola vez en este teléfono para cargar líderes y dotación.</p>
           <div style="display:flex;gap:8px;align-items:center;">
-            <input class="text-input" type="password" id="inp-clave-planta" placeholder="Clave de planta" style="flex:1;">
+            <input class="text-input tabular" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="12" id="inp-clave-planta" placeholder="PIN de planta" style="flex:1;font-size:20px;letter-spacing:0.15em;text-align:center;">
             <button type="button" class="btn-primary" id="btn-clave-planta" style="width:auto;min-width:110px;">Entrar</button>
           </div>
           <div id="clave-planta-error"></div>
