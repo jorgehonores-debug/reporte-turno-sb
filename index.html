@@ -1312,6 +1312,19 @@
     .param-row { display: flex; flex-direction: column; gap: 4px; }
     .param-label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
     .param-ref { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .params-collapsible > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+    .params-collapsible > summary::-webkit-details-marker { display: none; }
+    .params-collapsible > summary::before { content: '▸'; color: var(--brand-green); font-size: 13px; }
+    .params-collapsible[open] > summary::before { content: '▾'; }
+    .params-collapsible-body { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+    .param-origin-bar { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border); background: var(--ok-bg); border-radius: var(--radius-md); padding: 10px 12px; margin-bottom: 10px; }
+    .param-origin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .param-origin-label { font-size: 13px; font-weight: 700; color: var(--brand-green); }
+    .param-mod-badge { display: inline-block; padding: 1px 7px; border-radius: 4px; background: var(--warn-bg); color: var(--warn-text); font-size: 11px; font-weight: 800; }
+    .stop-item-block { border: 1px solid var(--border-strong); border-radius: var(--radius-md); padding: 10px; display: flex; flex-direction: column; gap: 10px; margin-bottom: 10px; background: var(--bg-card); }
+    .stop-item-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .stop-item-head b { font-size: 15px; color: var(--ink-strong); }
+    .stop-group-badge { display: inline-block; padding: 1px 6px; border-radius: 4px; background: var(--ok-bg); color: var(--brand-green); font-size: 11px; font-weight: 800; margin-left: 6px; vertical-align: middle; }
     .btn-master-na {
       width: 100%;
       min-height: 52px;
@@ -1482,6 +1495,7 @@
           <p class="field-hint">Lecturas del HMI Lindner. Si no operó una parte o toda la línea, elige «No aplica».</p>
           <div id="params-suggest-slot"></div>
           <button type="button" class="btn-master-na" id="btn-params-na">Máquina detenida todo el turno (Todo: No aplica)</button>
+          <div id="params-origin-slot"></div>
           <div id="params-blocks-container"></div>
         </div>
       </section>
@@ -1603,8 +1617,9 @@
           </div>
           <div id="equip-visual-slot"></div>
           <div class="field-group">
-            <span class="field-label">Toca el equipo</span>
+            <span class="field-label">Toca uno o más equipos (puedes cambiar de línea)</span>
             <div class="eq-grid" id="equip-selector"></div>
+            <div id="selected-equip-summary"></div>
           </div>
         </div>
         <div data-wstep="2" style="display:contents">
@@ -1627,19 +1642,11 @@
           <div id="modal-time-feedback"></div>
         </div>
         <div data-wstep="3" style="display:contents">
+          <div id="stop-items-container"></div>
           <div class="field-group">
-            <span class="field-label">¿Qué pasó?</span>
-            <div class="chip-grid" id="cause-selector"></div>
-          </div>
-          <div class="field-group" id="component-group">
-            <label class="field-label" for="m-componente">Parte afectada (opcional)</label>
-            <div class="chip-grid" id="part-selector"></div>
-            <input class="text-input" type="text" id="m-componente" placeholder="Otra parte: rodamiento, sensor, correa">
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="m-solucion">¿Qué se hizo para solucionar?</label>
+            <label class="field-label" for="m-solucion">Solución común (opcional, se aplica a todos los equipos del evento)</label>
             <div class="quick-time-row" id="solution-quick"></div>
-            <textarea class="textarea-input" id="m-solucion"></textarea>
+            <textarea class="textarea-input" id="m-solucion" placeholder="Qué se hizo para solucionar"></textarea>
           </div>
           <div class="field-group">
             <span class="field-label">Foto (opcional)</span>
@@ -1895,9 +1902,32 @@
       var o = stops[i];
       if (o.uid === candidate.uid || !o.end) continue;
       var r = interval(o.start, o.end, dateISO, turno);
-      if (r.valid && cStart < r.end && r.start < cEnd) return o;
+      if (!(r.valid && cStart < r.end && r.start < cEnd)) continue;
+      if (candidate.grupoId && o.grupoId && candidate.grupoId === o.grupoId
+        && candidate.code !== o.code
+        && candidate.start === o.start && (candidate.end || '') === (o.end || '')) continue;
+      return o;
     }
     return null;
+  }
+
+  /* Minutos únicos detenidos: la unión de rangos, igual que oeeAutoStops_ (no suma dos equipos simultáneos). */
+  function totalStopMinutes(stops, dateISO, turno) {
+    var spans = [];
+    (stops || []).forEach(function (s) {
+      if (!s.end) return;
+      var r = interval(s.start, s.end, dateISO, turno);
+      if (r.valid) spans.push([r.start, r.end]);
+    });
+    spans.sort(function (a, b) { return a[0] - b[0]; });
+    var total = 0, end = -1;
+    spans.forEach(function (sp) {
+      if (sp[1] > end) {
+        total += sp[1] - Math.max(sp[0], end);
+        end = sp[1];
+      }
+    });
+    return total;
   }
 
   /* Texto libre seguro para la columna histórica: sin puntos, punto y coma ni saltos (el parser de OEE
@@ -1938,11 +1968,12 @@
   }
 
   function actionsText(state) {
-    var rows = sortStops(state.detenciones, state.turno).filter(function (s) { return s.solucion; });
+    var rows = sortStops(state.detenciones, state.turno).filter(function (s) { return s.solucion || s.comentario; });
     if (!rows.length) return '';
     return 'Acciones en detenciones:\n' + rows.map(function (s) {
       var eq = BY_CODE[s.code];
-      return '- ' + (eq ? eq.name : s.code) + ': ' + s.solucion.trim();
+      var detail = [String(s.comentario || '').trim(), String(s.solucion || '').trim()].filter(Boolean).join('. ');
+      return '- ' + (eq ? eq.name : s.code) + ': ' + detail;
     }).join('\n');
   }
 
@@ -2006,9 +2037,7 @@
       title: 'Tornillos de dosificación y descarga (Frequency [Hz])',
       fields: [
         { key: 'pos181', label: 'Pos. 181 — Tornillo de descarga', unit: 'Hz', min: 15, max: 50, step: 1, ref: '28 Hz' },
-        { key: 'pos182', label: 'Pos. 182 — Tornillo de descarga', unit: 'Hz', min: 15, max: 50, step: 1, ref: '' },
-        { key: 'pos422', label: 'Pos. 422 — Tornillo silo 420', unit: 'Hz', min: 15, max: 50, step: 1, ref: '' },
-        { key: 'pos423', label: 'Pos. 423 — Tornillo silo 420', unit: 'Hz', min: 15, max: 50, step: 1, ref: '' }
+        { key: 'pos182', label: 'Pos. 182 — Tornillo de descarga', unit: 'Hz', min: 15, max: 50, step: 1, ref: '' }
       ]
     },
     {
@@ -2024,8 +2053,11 @@
     },
     {
       id: 'silo',
-      title: 'Silo intermedio (Pos. 420)',
+      title: 'Silo 420 — precargado',
+      collapsible: true,
       fields: [
+        { key: 'pos422', label: 'Pos. 422 — Tornillo silo 420', unit: 'Hz', min: 15, max: 50, step: 1, ref: '' },
+        { key: 'pos423', label: 'Pos. 423 — Tornillo silo 420', unit: 'Hz', min: 15, max: 50, step: 1, ref: '' },
         { key: 'siloWarnMax', label: 'Warning max fill level [cm]', unit: 'cm', min: 90, max: 150, step: 5, ref: '125 cm' },
         { key: 'siloResetMax', label: 'Reset max fill level [cm]', unit: 'cm', min: 80, max: 140, step: 5, ref: '115 cm' },
         { key: 'siloLimitAmp', label: 'Limit reserve [A]', unit: 'A', min: 3, max: 15, step: 1, ref: '7 A' }
@@ -2119,7 +2151,7 @@
         reporte_id: reportId(state), n: i + 1, dia_operacional: state.fecha, turno: state.turno, lider: state.lider,
         inicio: isoAt(state.fecha, r.start), fin: isoAt(state.fecha, r.end), minutos: r.minutes,
         tipo: eq.kind || 'EQUIPO', linea: eq.zone || '', activo: eq.zone === 'SIN' ? '' : s.code,
-        equipo: eq.name || '', componente: partLabel(s),
+        equipo: eq.name || '', componente: [partLabel(s), s.comentario ? 'Comentario: ' + s.comentario : ''].filter(Boolean).join(' | '),
         causa: s.cause && CAUSES[s.cause] ? CAUSES[s.cause][0] : (eq.zone === 'SIN' ? eq.name : ''),
         solucion: s.solucion || '', foto: s.fotoId ? '(enlace de Drive)' : '',
         texto_planilla: compatLine(s), estado: 'VIGENTE'
@@ -2193,14 +2225,13 @@
     var open = state.detenciones.filter(function (s) { return !s.end; });
     if (open.length) err('Hay ' + open.length + ' detención sin hora de término.', 'fallas');
     if (!state.detenciones.length && !state.sinDetenciones) err('Registra las detenciones o marca «Turno sin detenciones».', 'fallas');
-    var total = 0, win = shiftWindow(state.fecha, state.turno);
+    var total = totalStopMinutes(state.detenciones, state.fecha, state.turno), win = shiftWindow(state.fecha, state.turno);
     var overlapSeen = false;
     state.detenciones.forEach(function (s) {
       if (!s.end) return;
       var r = interval(s.start, s.end, state.fecha, state.turno);
       var name = BY_CODE[s.code] ? BY_CODE[s.code].name : s.code;
       if (!r.valid) { err(name + ': ' + r.msg, 'fallas'); return; }
-      total += r.minutes;
       if (r.outside) warn(name + ' (' + s.start + ' a ' + s.end + ') queda fuera del horario del turno.', 'fallas');
       if (!overlapSeen && findOverlap(state.detenciones, s, state.fecha, state.turno)) {
         overlapSeen = true;
@@ -2233,7 +2264,7 @@
     GRID_ROWS: GRID_ROWS, GRID_LABELS: GRID_LABELS, GRID_CARDS: GRID_CARDS,
     PARAM_BLOCKS: PARAM_BLOCKS, PARAM_KEYS: PARAM_KEYS,
     parseHHMM: parseHHMM, hhmm: hhmm, shiftWindow: shiftWindow, oeeScheduleWindow: oeeScheduleWindow, interval: interval, isoAt: isoAt,
-    sortStops: sortStops, findOverlap: findOverlap, legacySafe: legacySafe, compatLine: compatLine,
+    sortStops: sortStops, findOverlap: findOverlap, totalStopMinutes: totalStopMinutes, legacySafe: legacySafe, compatLine: compatLine,
     compatText: compatText, actionsText: actionsText, partLabel: partLabel, tons: tons, fmtDateCL: fmtDateCL,
     buildAbsenceSummary: buildAbsenceSummary, buildParamSummary: buildParamSummary,
     reportId: reportId, buildPayload: buildPayload, validate: validate
@@ -2301,6 +2332,7 @@
     return {
       envioId: uid(), activeTab: 'fallas', lider: '', fecha: s.fecha, turno: s.turno,
       asistencia: [], apoyos: [], parametros: {},
+      paramBase: null, paramConfirmados: false,
       sacas1000: 0, sacas1150: 0, tipoFardo: '', fardosA: 0, fardosB: 0, fardosAlambre: 0, fardosColor: 0,
       plumilla: 0, lodo: 0, durezas: 0, sinDetenciones: false, detenciones: [], machineStatus: {},
       novedades: '', instrucciones: '', fotosCierre: [], chkSaliente: false, chkEntrante: false,
@@ -2448,11 +2480,7 @@
   function renderFallas() {
     var list = $('stop-list-container');
     var stops = RT.sortStops(state.detenciones, state.turno);
-    var total = 0;
-    stops.forEach(function (s) {
-      var r = s.end ? RT.interval(s.start, s.end, state.fecha, state.turno) : null;
-      if (r && r.valid) total += r.minutes;
-    });
+    var total = RT.totalStopMinutes(stops, state.fecha, state.turno);
     $('kpi-stop-count').textContent = stops.length;
     $('kpi-stop-mins').textContent = fmtInt(total) + ' min';
     $('badge-fallas').textContent = stops.length;
@@ -2488,15 +2516,18 @@
       var cause = s.cause && RT.CAUSES[s.cause] ? RT.CAUSES[s.cause][0] : '';
       var thumb = img(s.code);
       var photo = s.fotoId && photoCache[s.fotoId];
+      var groupCount = s.grupoId ? state.detenciones.filter(function (x) { return x.grupoId === s.grupoId; }).length : 0;
       card.innerHTML =
         '<div class="stop-top"><div class="stop-head-info"><span class="stop-eq-name">' + esc(eq.name) + '</span>'
+        + (groupCount > 1 ? '<span class="stop-group-badge">Simultánea</span>' : '')
         + '<span class="stop-eq-code">' + esc(eq.sub) + (cause ? ' · ' + esc(cause) : '') + '</span></div>'
         + '<span class="stop-duration-pill' + (s.end ? '' : ' open') + '">' + (s.end ? (r.valid ? r.minutes + ' min' : 'revisar') : 'En curso') + '</span></div>'
         + '<div class="' + (thumb ? 'stop-thumb-row' : '') + '">'
         + (thumb ? '<img class="stop-thumb" src="' + thumb + '" alt="">' : '')
         + '<div class="stop-time-line">' + esc(s.start) + ' a ' + (s.end ? esc(s.end) : '...') + '</div></div>'
-        + (RT.partLabel(s) || s.solucion || photo ? '<div class="stop-detail-grid">'
+        + (RT.partLabel(s) || s.comentario || s.solucion || photo ? '<div class="stop-detail-grid">'
           + (RT.partLabel(s) ? '<div class="stop-detail-row"><span class="stop-detail-label">Parte</span><span>' + esc(RT.partLabel(s)) + '</span></div>' : '')
+          + (s.comentario ? '<div class="stop-detail-row"><span class="stop-detail-label">Comentario</span><span>' + esc(s.comentario) + '</span></div>' : '')
           + (s.solucion ? '<div class="stop-detail-row"><span class="stop-detail-label">Qué se hizo</span><span>' + esc(s.solucion) + '</span></div>' : '')
           + (photo ? '<img class="stop-thumb" src="' + photo + '" alt="Foto de la falla">' : '')
           + '</div>' : '')
@@ -2608,6 +2639,72 @@
     return opts;
   }
 
+  var siloParamsOpen = false;
+
+  function paramOriginLabel(base) {
+    if (!base) return '';
+    var turno = String(base.turno || '').trim();
+    var m = /(?:turno\s*)?([ABC])\b/i.exec(turno);
+    var letra = m ? m[1].toUpperCase() : turno;
+    var fecha = String(base.fecha || '').trim();
+    var dm = /^(\d{4})-(\d{2})-(\d{2})/.exec(fecha);
+    var ddmm = dm ? dm[3] + '/' + dm[2] : fecha;
+    if (letra && ddmm) return 'Precargado desde Turno ' + letra + ' · ' + ddmm;
+    if (letra) return 'Precargado desde Turno ' + letra;
+    if (ddmm) return 'Precargado desde turno anterior · ' + ddmm;
+    return 'Precargado desde turno anterior';
+  }
+
+  function normalizeParamValue(f, raw) {
+    if (raw === null || raw === undefined) return '';
+    var s = String(raw).trim();
+    if (!s) return '';
+    if (/^no\s*aplica$/i.test(s)) return 'No aplica';
+    var m = /^-?\d+(?:[.,]\d+)?/.exec(s);
+    if (m) {
+      var num = Number(m[0].replace(',', '.'));
+      if (isFinite(num)) {
+        var candidate = String(Math.round(num));
+        for (var v = f.min; v <= f.max; v += f.step) {
+          if (String(v) === candidate) return candidate;
+        }
+      }
+    }
+    return s;
+  }
+
+  function applyUltimosParametros(u) {
+    if (!u || typeof u !== 'object') return false;
+    state.parametros = state.parametros || {};
+    var pre = {};
+    var tiene = false;
+    RT.PARAM_KEYS.forEach(function (f) {
+      var val = normalizeParamValue(f, u[f.key]);
+      if (val && val !== 'No aplica') {
+        pre[f.key] = val;
+        tiene = true;
+      }
+    });
+    if (!tiene) return false;
+    var changed = false;
+    RT.PARAM_KEYS.forEach(function (f) {
+      var cur = state.parametros[f.key];
+      var vacio = cur === undefined || cur === null || String(cur).trim() === '';
+      if (vacio) {
+        state.parametros[f.key] = pre[f.key] !== undefined ? pre[f.key] : 'No aplica';
+        changed = true;
+      }
+    });
+    if (!changed) return false;
+    var valores = {};
+    RT.PARAM_KEYS.forEach(function (f) {
+      valores[f.key] = pre[f.key] !== undefined ? pre[f.key] : 'No aplica';
+    });
+    state.paramBase = { turno: String(u.turno || ''), fecha: String(u.fecha || ''), valores: valores };
+    state.paramConfirmados = false;
+    return true;
+  }
+
   function renderParametros() {
     var params = state.parametros || {};
     var allNa = RT.PARAM_KEYS.every(function (f) { return params[f.key] === 'No aplica'; });
@@ -2628,18 +2725,52 @@
       suggestSlot.innerHTML = '';
     }
 
+    var originSlot = $('params-origin-slot');
+    if (originSlot) {
+      if (state.paramBase) {
+        var modCount = RT.PARAM_KEYS.filter(function (f) {
+          return String(params[f.key] || '') !== String((state.paramBase.valores || {})[f.key] || '');
+        }).length;
+        originSlot.innerHTML = '<div class="param-origin-bar">'
+          + '<div class="param-origin-row"><span class="param-origin-label">' + esc(paramOriginLabel(state.paramBase)) + '</span>'
+          + (modCount === 0 && state.paramConfirmados ? '<span class="param-origin-label">Confirmado sin cambios</span>' : '') + '</div>'
+          + '<div class="param-origin-row"><span class="field-hint" style="margin:0;">'
+          + (modCount ? modCount + ' campo(s) modificado(s) respecto del turno anterior.' : 'Todos los campos coinciden con el turno anterior.')
+          + '</span>'
+          + (!state.submitted && modCount === 0 && !state.paramConfirmados
+            ? '<button type="button" class="btn-secondary" id="btn-params-confirm" style="min-height:40px;margin:0;">Confirmar sin cambios</button>' : '')
+          + '</div></div>';
+      } else {
+        originSlot.innerHTML = '';
+      }
+    }
+
     var box = $('params-blocks-container');
     box.innerHTML = RT.PARAM_BLOCKS.map(function (b) {
       var rows = b.fields.map(function (f) {
+        var val = params[f.key] || '';
+        var mod = state.paramBase && state.paramBase.valores && state.paramBase.valores[f.key] !== undefined
+          && String(val) !== String(state.paramBase.valores[f.key]);
         return '<div class="param-row">'
           + '<div class="param-label-row"><label class="field-label" for="param-' + f.key + '">' + esc(f.label) + '</label>'
-          + (f.ref ? '<span class="param-ref">Ref. HMI: ' + esc(f.ref) + '</span>' : '') + '</div>'
+          + '<span>' + (mod ? '<span class="param-mod-badge">Modificado</span> ' : '')
+          + (f.ref ? '<span class="param-ref">Ref. HMI: ' + esc(f.ref) + '</span>' : '') + '</span></div>'
           + '<select class="select-input" id="param-' + f.key + '" data-param="' + f.key + '"' + (state.submitted ? ' disabled' : '') + '>'
-          + paramOptionsHtml(f, params[f.key] || '')
+          + paramOptionsHtml(f, val)
           + '</select></div>';
       }).join('');
+      if (b.collapsible) {
+        return '<details class="params-block params-collapsible" data-params-collapsible="' + esc(b.id) + '"' + (siloParamsOpen ? ' open' : '') + '>'
+          + '<summary class="params-block-title">' + esc(b.title) + '</summary>'
+          + '<div class="params-collapsible-body">' + rows + '</div></details>';
+      }
       return '<div class="params-block"><h3 class="params-block-title">' + esc(b.title) + '</h3>' + rows + '</div>';
     }).join('');
+    box.querySelectorAll('details[data-params-collapsible]').forEach(function (d) {
+      d.addEventListener('toggle', function () {
+        if (d.getAttribute('data-params-collapsible') === 'silo') siloParamsOpen = d.open;
+      });
+    });
   }
 
   function renderProduccion() {
@@ -2799,18 +2930,43 @@
 
   function openStop(stopUid, step, endNow) {
     var existing = state.detenciones.filter(function (s) { return s.uid === stopUid; })[0];
-    draft = existing ? Object.assign({}, existing) : {
-      uid: uid(), code: '', start: '', end: '', part: '', componente: '', cause: '', solucion: '', fotoId: ''
-    };
-    draft.isNew = !existing;
-    draft.originalFoto = draft.fotoId;
-    draft.zone = draft.code ? RT.BY_CODE[draft.code].zone : 'LINDNER';
+    if (existing) {
+      var group = existing.grupoId
+        ? state.detenciones.filter(function (s) { return s.grupoId === existing.grupoId; })
+        : [existing];
+      var codes = [], items = {}, photoStop = null;
+      group.forEach(function (s) {
+        if (codes.indexOf(s.code) >= 0) return;
+        codes.push(s.code);
+        items[s.code] = {
+          cause: s.cause || '', part: s.part || '', componente: s.componente || '',
+          comentario: s.comentario || '', uid: s.uid
+        };
+        if (s.fotoId && !photoStop) photoStop = s;
+      });
+      draft = {
+        uid: existing.uid, codes: codes, items: items,
+        zone: existing.code && RT.BY_CODE[existing.code] ? RT.BY_CODE[existing.code].zone : 'LINDNER',
+        start: existing.start || '', end: existing.end || '',
+        grupoId: existing.grupoId || uid(), fullShift: !!existing.fullShift,
+        solucion: existing.solucion || '',
+        fotoId: photoStop ? photoStop.fotoId : (existing.fotoId || ''),
+        originalFoto: photoStop ? photoStop.fotoId : (existing.fotoId || ''),
+        isNew: false, activeCode: existing.code,
+        primaryCode: photoStop ? photoStop.code : existing.code
+      };
+    } else {
+      draft = {
+        uid: uid(), codes: [], items: {}, zone: 'LINDNER', start: '', end: '',
+        grupoId: uid(), fullShift: false, solucion: '', fotoId: '', originalFoto: '',
+        isNew: true, activeCode: '', primaryCode: ''
+      };
+    }
     if (endNow && !draft.end) draft.end = endNow;
     draft.step = step || 1;
     $('stop-modal-title').textContent = existing ? 'Editar detención' : 'Registrar detención';
     $('m-hora-ini').value = draft.start;
     $('m-hora-fin').value = draft.end;
-    $('m-componente').value = draft.componente;
     $('m-solucion').value = draft.solucion;
     $('modal-error').innerHTML = '';
     $('stop-modal').classList.add('open');
@@ -2839,17 +2995,14 @@
     saveState();
 
     draft = {
-      uid: uid(), code: '', start: startStr, end: endStr, part: '', componente: '',
-      cause: '', solucion: 'Línea detenida todo el turno.', fotoId: '', fullShift: true
+      uid: uid(), codes: [], items: {}, zone: 'LINDNER', start: startStr, end: endStr,
+      grupoId: uid(), fullShift: true, solucion: 'Línea detenida todo el turno.', fotoId: '', originalFoto: '',
+      isNew: true, activeCode: '', primaryCode: ''
     };
-    draft.isNew = true;
-    draft.originalFoto = '';
-    draft.zone = 'LINDNER';
     draft.step = 1;
     $('stop-modal-title').textContent = 'Línea detenida todo el turno (' + startStr + ' a ' + endStr + ')';
     $('m-hora-ini').value = draft.start;
     $('m-hora-fin').value = draft.end;
-    $('m-componente').value = '';
     $('m-solucion').value = draft.solucion;
     $('modal-error').innerHTML = '';
     $('stop-modal').classList.add('open');
@@ -2875,9 +3028,12 @@
 
   function renderVisual() {
     var slot = $('equip-visual-slot');
-    var eq = RT.BY_CODE[draft.code];
+    var code = draft.activeCode && draft.codes.indexOf(draft.activeCode) >= 0
+      ? draft.activeCode : (draft.codes.length ? draft.codes[draft.codes.length - 1] : '');
+    var eq = code ? RT.BY_CODE[code] : null;
     if (!eq) { slot.innerHTML = ''; return; }
-    var part = eq.parts.filter(function (p) { return p[0] === draft.part; })[0];
+    var item = draft.items[code] || {};
+    var part = eq.parts.filter(function (p) { return p[0] === item.part; })[0];
     var key = part && part[2] && img(part[2]) ? part[2] : eq.code;
     var html = '';
     if (img(key)) {
@@ -2893,9 +3049,55 @@
     slot.innerHTML = html;
   }
 
+  function stopItemFor(code) {
+    if (!draft.items) draft.items = {};
+    if (!draft.items[code]) {
+      draft.items[code] = { cause: '', part: '', componente: '', comentario: '', uid: '' };
+    }
+    return draft.items[code];
+  }
+
+  function stopItemHtml(code) {
+    var eq = RT.BY_CODE[code];
+    var item = stopItemFor(code);
+    var causes = RT.causesFor(code);
+    var h = '<div class="stop-item-block" data-stop-block="' + esc(code) + '">'
+      + '<div class="stop-item-head"><b>' + esc(eq.name) + '</b><span class="stop-eq-code">' + esc(eq.sub) + '</span></div>';
+    if (causes.length) {
+      h += '<div class="field-group"><span class="field-label">¿Qué pasó? <span class="req">*</span></span><div class="chip-grid">'
+        + causes.map(function (c) {
+          var on = item.cause === c;
+          return '<button type="button" class="choice-btn' + (on ? ' selected' : '') + '" data-stop-pick="' + esc(code)
+            + '" data-stop-field="cause" data-stop-value="' + esc(c) + '" aria-pressed="' + (on ? 'true' : 'false') + '">'
+            + '<span>' + esc(RT.CAUSES[c][0]) + '</span></button>';
+        }).join('') + '</div></div>';
+    }
+    if (eq.zone !== 'SIN') {
+      h += '<div class="field-group"><label class="field-label" for="m-comp-' + esc(code) + '">Parte afectada (opcional)</label>'
+        + '<div class="chip-grid">'
+        + eq.parts.map(function (p) {
+          var on = item.part === p[0];
+          return '<button type="button" class="choice-btn' + (on ? ' selected' : '') + '" data-stop-pick="' + esc(code)
+            + '" data-stop-field="part" data-stop-value="' + esc(p[0]) + '" aria-pressed="' + (on ? 'true' : 'false') + '">'
+            + '<span>' + esc(p[0]) + '</span></button>';
+        }).join('') + '</div>'
+        + '<input class="text-input" type="text" id="m-comp-' + esc(code) + '" data-item-code="' + esc(code)
+        + '" data-item-field="componente" value="' + esc(item.componente) + '" placeholder="Otra parte: rodamiento, sensor, correa"></div>';
+    }
+    h += '<div class="field-group"><label class="field-label" for="m-obs-' + esc(code) + '">Comentario de este equipo (opcional)</label>'
+      + '<textarea class="textarea-input" id="m-obs-' + esc(code) + '" data-item-code="' + esc(code)
+      + '" data-item-field="comentario" placeholder="Qué pasó en ' + esc(eq.name) + '">' + esc(item.comentario) + '</textarea></div>';
+    return h + '</div>';
+  }
+
+  function renderModalKeepScroll() {
+    var sc = $('stop-modal-body').scrollTop;
+    renderModal();
+    $('stop-modal-body').scrollTop = sc;
+  }
+
   function renderModal() {
-    var eq = RT.BY_CODE[draft.code];
-    var names = ['1. Equipo', '2. Horario', '3. Qué pasó'];
+    var names = ['1. Equipo(s)', '2. Horario', '3. Qué pasó'];
     var steps = $('wizard-steps');
     steps.innerHTML = '';
     names.forEach(function (n, i) {
@@ -2903,7 +3105,7 @@
       b.type = 'button';
       b.className = 'wizard-step' + (draft.step === i + 1 ? ' active' : (draft.step > i + 1 ? ' done' : ''));
       b.textContent = n;
-      b.addEventListener('click', function () { if (i === 0 || draft.code) goStep(i + 1); });
+      b.addEventListener('click', function () { if (i === 0 || draft.codes.length) goStep(i + 1); });
       steps.appendChild(b);
     });
     document.querySelectorAll('[data-wstep]').forEach(function (el) { el.hidden = Number(el.getAttribute('data-wstep')) !== draft.step; });
@@ -2912,38 +3114,50 @@
 
     if (draft.step === 1) {
       chips($('zone-selector'), RT.ZONES.map(function (z) { return [z.id, z.label, z.sub]; }), draft.zone,
-        function (v) { draft.zone = v; draft.code = ''; renderModal(); });
+        function (v) { draft.zone = v; renderModalKeepScroll(); });
       renderVisual();
       var grid = $('equip-selector');
       grid.innerHTML = '';
       RT.EQUIPMENT.filter(function (e) { return e.zone === draft.zone; }).forEach(function (e) {
+        var selected = draft.codes.indexOf(e.code) >= 0;
         var b = document.createElement('button');
         b.type = 'button';
-        b.className = 'eq-card' + (e.code === draft.code ? ' selected' : '');
-        b.setAttribute('aria-pressed', e.code === draft.code ? 'true' : 'false');
+        b.className = 'eq-card' + (selected ? ' selected' : '');
+        b.setAttribute('aria-pressed', selected ? 'true' : 'false');
         b.setAttribute('data-code', e.code);
         b.innerHTML = (img(e.code) ? '<img src="' + img(e.code) + '" alt="">' : '')
           + '<span class="eq-card-body">' + tagHtml(e) + '<span class="eq-card-name">' + esc(e.name) + '</span><span class="eq-card-code">' + esc(e.sub) + '</span>'
           + (e.tag ? '<span class="eq-card-warn">' + esc(e.alert) + '</span>' : '') + '</span>';
         b.addEventListener('click', function () {
-          if (draft.code !== e.code) { draft.part = ''; draft.cause = ''; }
-          draft.code = e.code;
+          var idx = draft.codes.indexOf(e.code);
+          if (idx >= 0) {
+            draft.codes.splice(idx, 1);
+            if (draft.activeCode === e.code) draft.activeCode = draft.codes.length ? draft.codes[draft.codes.length - 1] : '';
+          } else {
+            draft.codes.push(e.code);
+            stopItemFor(e.code);
+            draft.activeCode = e.code;
+          }
+          if (!draft.primaryCode || draft.codes.indexOf(draft.primaryCode) < 0) {
+            draft.primaryCode = draft.codes.length ? draft.codes[0] : '';
+          }
           $('modal-error').innerHTML = '';
-          renderModal();
-          $('stop-modal-body').scrollTop = 0;
+          renderModalKeepScroll();
         });
         grid.appendChild(b);
       });
+      var summary = $('selected-equip-summary');
+      if (summary) {
+        summary.innerHTML = draft.codes.length
+          ? '<p class="field-hint" style="margin-top:8px;">Seleccionados (' + draft.codes.length + '): '
+            + draft.codes.map(function (c) { var e = RT.BY_CODE[c]; return esc(e ? e.name : c); }).join(', ') + '</p>'
+          : '<p class="field-hint" style="margin-top:8px;">Puedes marcar más de un equipo, incluso de otras líneas.</p>';
+      }
     }
     if (draft.step === 2) timeFeedback();
-    if (draft.step === 3 && eq) {
-      var causes = RT.causesFor(eq.code);
-      $('cause-selector').parentNode.hidden = !causes.length;
-      chips($('cause-selector'), causes.map(function (c) { return [c, RT.CAUSES[c][0]]; }), draft.cause,
-        function (v) { draft.cause = v; renderModal(); });
-      $('component-group').hidden = eq.zone === 'SIN';
-      chips($('part-selector'), eq.parts.map(function (p) { return [p[0], p[0]]; }), draft.part,
-        function (v) { draft.part = draft.part === v ? '' : v; renderModal(); });
+    if (draft.step === 3) {
+      $('stop-items-container').innerHTML = draft.codes.map(stopItemHtml).join('');
+      $('m-solucion').value = draft.solucion || '';
       var q = $('solution-quick');
       q.innerHTML = '';
       SOLUTIONS.forEach(function (txt) {
@@ -2972,13 +3186,25 @@
   }
 
   function timeProblem() {
+    if (!draft.codes || !draft.codes.length) return 'Toca al menos un equipo o sistema afectado.';
     if (!draft.start) return 'Indica a qué hora empezó.';
     if (draft.end) {
       var r = RT.interval(draft.start, draft.end, state.fecha, state.turno);
       if (!r.valid) return r.msg;
     }
-    var o = RT.findOverlap(state.detenciones, draft, state.fecha, state.turno);
-    if (o) return 'Se pisa con ' + RT.BY_CODE[o.code].name + ' (' + o.start + ' a ' + o.end + ').';
+    for (var i = 0; i < draft.codes.length; i++) {
+      var code = draft.codes[i];
+      var item = draft.items[code] || {};
+      var candidate = {
+        uid: item.uid || (draft.uid + ':' + code), code: code,
+        start: draft.start, end: draft.end, grupoId: draft.grupoId
+      };
+      var o = RT.findOverlap(state.detenciones, candidate, state.fecha, state.turno);
+      if (o) {
+        var name = RT.BY_CODE[o.code] ? RT.BY_CODE[o.code].name : o.code;
+        return 'Se pisa con ' + name + ' (' + o.start + ' a ' + o.end + ').';
+      }
+    }
     return '';
   }
 
@@ -2994,33 +3220,64 @@
       : alertHtml('ok', r.minutes + ' minutos', 'Dentro del turno.');
   }
 
+  function syncStopItemsFromDom() {
+    if (!draft) return;
+    document.querySelectorAll('[data-item-code]').forEach(function (el) {
+      var code = el.getAttribute('data-item-code');
+      var field = el.getAttribute('data-item-field');
+      if (!draft.codes || draft.codes.indexOf(code) < 0) return;
+      stopItemFor(code)[field] = String(el.value || '').trim();
+    });
+    var sol = $('m-solucion');
+    if (sol) draft.solucion = String(sol.value || '').trim();
+  }
+
   function saveStop() {
-    if (!draft.code) return modalError('Toca el equipo o sistema afectado.');
-    if (draft.fullShift && draft.code === 'SIN_HUMEDAD') {
+    if (!draft.codes || !draft.codes.length) return modalError('Toca al menos un equipo o sistema afectado.');
+    if (draft.fullShift && draft.codes.indexOf('SIN_HUMEDAD') >= 0) {
       return modalError('Para «Línea detenida todo el turno» elige el equipo/sistema o Mantención/Luz/Carga/Operacional (Humedad se excluye del OEE).');
     }
     if (draft.step === 1) return goStep(draft.fullShift ? 3 : 2);
     var tp = timeProblem();
     if (draft.step === 2) return tp ? modalError(tp) : goStep(3);
     if (tp) { goStep(2); return modalError(tp); }
-    var eq = RT.BY_CODE[draft.code];
-    draft.componente = $('m-componente').value.trim();
-    draft.solucion = $('m-solucion').value.trim();
-    if (RT.causesFor(eq.code).length && !draft.cause) return modalError('Elige qué pasó.');
-    if (eq.code !== 'L380' && /trenza/i.test(draft.componente)) return modalError('La trenza se registra en el Secador térmico (L380). Cambia el equipo o el texto.');
-    if (draft.end && eq.zone !== 'SIN' && !draft.solucion) return modalError('Escribe qué se hizo para solucionar.');
-    var clean = {};
-    ['uid', 'code', 'start', 'end', 'part', 'componente', 'cause', 'solucion', 'fotoId', 'fullShift'].forEach(function (k) {
-      if (draft[k] !== undefined) clean[k] = draft[k];
+    syncStopItemsFromDom();
+    var commonSol = String(draft.solucion || '').trim();
+    for (var i = 0; i < draft.codes.length; i++) {
+      var code = draft.codes[i];
+      var eq = RT.BY_CODE[code];
+      var item = stopItemFor(code);
+      if (RT.causesFor(code).length && !item.cause) return modalError('Elige qué pasó en ' + eq.name + '.');
+      var freeText = String(item.componente || '') + ' ' + String(item.comentario || '');
+      if (code !== 'L380' && /trenza/i.test(freeText)) {
+        return modalError('La trenza se registra en el Secador térmico (L380). Cambia el equipo o el texto en ' + eq.name + '.');
+      }
+      if (draft.end && eq.zone !== 'SIN' && !commonSol && !String(item.comentario || '').trim()) {
+        return modalError('Escribe qué se hizo para solucionar ' + eq.name + ' (solución común o comentario del equipo).');
+      }
+    }
+    var grupoId = draft.grupoId || uid();
+    var primary = draft.primaryCode && draft.codes.indexOf(draft.primaryCode) >= 0 ? draft.primaryCode : draft.codes[0];
+    var oldUids = Object.keys(draft.items || {}).map(function (c) { return draft.items[c].uid; }).filter(Boolean);
+    var rows = draft.codes.map(function (code) {
+      var item = draft.items[code] || {};
+      var row = {
+        uid: item.uid || uid(), code: code, start: draft.start, end: draft.end,
+        part: item.part || '', componente: String(item.componente || '').trim(), cause: item.cause || '',
+        solucion: commonSol, comentario: String(item.comentario || '').trim(),
+        fotoId: code === primary ? (draft.fotoId || '') : '', grupoId: grupoId
+      };
+      if (draft.fullShift) row.fullShift = true;
+      return row;
     });
-    var i = state.detenciones.map(function (s) { return s.uid; }).indexOf(clean.uid);
     if (draft.originalFoto && draft.originalFoto !== draft.fotoId) delPhoto(draft.originalFoto);
-    if (i >= 0) state.detenciones[i] = clean; else state.detenciones.push(clean);
+    state.detenciones = state.detenciones.filter(function (s) { return oldUids.indexOf(s.uid) < 0; });
+    rows.forEach(function (r) { state.detenciones.push(r); });
     state.sinDetenciones = false;
     draft = null;
     $('stop-modal').classList.remove('open');
     refresh();
-    toast(clean.end ? 'Detención guardada' : 'Guardada en curso');
+    toast(rows[0].end ? 'Detención guardada' : 'Guardada en curso');
   }
 
   /* ---------- Envío ---------- */
@@ -3114,7 +3371,7 @@
         body: JSON.stringify({ action: 'config', clave: clave || '' })
       }).then(function (res) { return res.json(); }).then(function (r) {
         if (!r || !r.ok) throw new Error((r && r.error) || 'Clave incorrecta');
-        window.REPORTE_TURNO_CONFIG = { apiUrl: apiUrl, clave: clave || '', lideres: r.lideres || [], dotacion: r.dotacion || {} };
+        window.REPORTE_TURNO_CONFIG = { apiUrl: apiUrl, clave: clave || '', lideres: r.lideres || [], dotacion: r.dotacion || {}, ultimosParametros: r.ultimosParametros || null };
         var sel = $('inp-lider');
         if (sel && r.lideres && r.lideres.length) {
           var prev = state.lider;
@@ -3122,6 +3379,7 @@
             + r.lideres.map(function (l) { return '<option value="' + esc(l) + '">' + esc(l) + '</option>'; }).join('');
           if (prev && r.lideres.indexOf(prev) >= 0) sel.value = prev;
         }
+        if (applyUltimosParametros(r.ultimosParametros)) saveState();
         renderAll();
         return r;
       });
@@ -3171,6 +3429,7 @@
   function resetDraft() {
     clearPhotos();
     state = emptyState();
+    if (applyUltimosParametros((window.REPORTE_TURNO_CONFIG || {}).ultimosParametros)) saveState();
     switchTab('fallas');
     renderAll();
     toast('Borrador nuevo');
@@ -3276,6 +3535,25 @@
       markAllParamsNA();
     }
   });
+  document.addEventListener('click', function (ev) {
+    var pick = ev.target.closest('[data-stop-pick]');
+    if (pick && draft && !state.submitted) {
+      var code = pick.getAttribute('data-stop-pick');
+      var field = pick.getAttribute('data-stop-field');
+      var val = pick.getAttribute('data-stop-value');
+      var item = stopItemFor(code);
+      if (field === 'part') item.part = item.part === val ? '' : val;
+      else item[field] = val;
+      renderModalKeepScroll();
+      return;
+    }
+    var pc = ev.target.closest('#btn-params-confirm');
+    if (pc && !state.submitted) {
+      state.paramConfirmados = true;
+      refresh();
+      toast('Parámetros confirmados sin cambios');
+    }
+  });
   document.addEventListener('input', function (ev) {
     if (state.submitted) return;
     var t = ev.target;
@@ -3292,6 +3570,10 @@
     } else if (t.hasAttribute('data-adetalle')) {
       var adidx = Number(t.getAttribute('data-adetalle'));
       if (state.apoyos[adidx]) { state.apoyos[adidx].detalle = t.value; saveState(); renderEnviar(); }
+    } else if (t.hasAttribute('data-item-code')) {
+      if (draft && draft.items && draft.items[t.getAttribute('data-item-code')]) {
+        draft.items[t.getAttribute('data-item-code')][t.getAttribute('data-item-field')] = t.value;
+      }
     }
   });
   document.addEventListener('change', function (ev) {
@@ -3300,6 +3582,7 @@
     if (t.hasAttribute('data-param')) {
       state.parametros = state.parametros || {};
       state.parametros[t.getAttribute('data-param')] = t.value;
+      state.paramConfirmados = false;
       refresh();
     }
   });
@@ -3358,7 +3641,6 @@
       renderModal();
     }, function () { toast('No se pudo leer la foto.'); });
   });
-  $('m-componente').addEventListener('input', function (e) { draft.componente = e.target.value; });
   $('m-solucion').addEventListener('input', function (e) { draft.solucion = e.target.value; });
   $('m-hora-ini').addEventListener('input', function (e) { draft.start = e.target.value; timeFeedback(); });
   $('m-hora-fin').addEventListener('input', function (e) { draft.end = e.target.value; timeFeedback(); });
