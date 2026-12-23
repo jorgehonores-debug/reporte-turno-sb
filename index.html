@@ -1437,7 +1437,7 @@
   </style>
 </head>
 <body>
-  <div class="pin-gate" id="pin-gate" hidden role="dialog" aria-modal="true" aria-labelledby="pin-gate-title">
+  <div class="pin-gate" id="pin-gate" role="dialog" aria-modal="true" aria-labelledby="pin-gate-title">
     <form class="pin-gate-card" id="pin-gate-form" novalidate>
       <img class="pin-gate-logo" id="pin-gate-logo" alt="Recupac">
       <h1 class="pin-gate-title" id="pin-gate-title">Reporte de Turno — Planta San Bernardo</h1>
@@ -1496,11 +1496,8 @@
           <h2 class="panel-title">Turno</h2>
           <div class="field-group">
             <label class="field-label" for="inp-lider">Líder <span class="req">*</span></label>
-            <select class="select-input" id="inp-lider" data-field="lider">
+            <select class="select-input" id="inp-lider" disabled data-field="lider">
               <option value="">Elige tu nombre</option>
-              <option>Líder 1 (Demo)</option>
-              <option>Líder 2 (Demo)</option>
-              <option>Líder 3 (Demo)</option>
             </select>
           </div>
           <div class="field-group">
@@ -1638,7 +1635,7 @@
           </label>
           <pre class="json-pre" id="json-payload-preview"></pre>
         </details>
-        <button type="button" class="btn-secondary" id="btn-load-demo">Cargar turno de ejemplo</button>
+        <button type="button" class="btn-secondary" id="btn-load-demo" hidden disabled>Cargar turno de ejemplo</button>
         <button type="button" class="btn-secondary" id="btn-reset-demo">Borrar borrador y empezar de nuevo</button>
         <p class="field-hint">Prototipo de diseño. No envía ni guarda nada fuera de este teléfono.</p>
       </section>
@@ -2406,7 +2403,7 @@
     if (window.REPORTE_TURNO_CONFIG && window.REPORTE_TURNO_CONFIG.dotacion && window.REPORTE_TURNO_CONFIG.dotacion[lider]) {
       return window.REPORTE_TURNO_CONFIG.dotacion[lider];
     }
-    return DEMO_ROSTER[lider] || [];
+    return [];
   }
 
   function syncRosterForLeader(lider) {
@@ -2430,7 +2427,14 @@
     return emptyState();
   }
 
-  var state = loadState();
+  function recoverLeader(d) {
+    if (!d.submitted && Object.prototype.hasOwnProperty.call(DEMO_ROSTER, d.lider)) {
+      d.asistencia = d.asistencia.filter(function (a) { return !/^Operario Demo /.test(a.nombre); });
+      d.lider = '';
+    }
+    return d;
+  }
+  var state = recoverLeader(loadState());
 
   function saveState() {
     state.lastSaved = 'Guardado ' + nowHHMM();
@@ -3430,15 +3434,23 @@
     getSubmitBundle: function () { return { payload: RT.buildPayload(state), fotos: packPhotos(state) }; },
     validate: function () { return RT.validate(state); },
     loadServerConfig: function (apiUrl, clave) {
+      var controller = new AbortController();
+      var timer = setTimeout(function () { controller.abort(); }, 25000);
       return fetch(apiUrl, {
+        signal: controller.signal,
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ action: 'config', clave: clave || '' })
       }).then(function (res) { return res.json(); }).then(function (r) {
-        if (!r || !r.ok) throw new Error((r && r.error) || 'Clave incorrecta');
+        if (!r || !r.ok) throw new Error((r && r.error) || 'No se pudo cargar la dotación. Vuelve a ingresar.');
+        if (!Array.isArray(r.lideres) || !r.lideres.length || !r.lideres.every(function (l) {
+          return typeof l === 'string' && l.trim() && !/demo/i.test(l) && r.dotacion &&
+            Array.isArray(r.dotacion[l]) && r.dotacion[l].length;
+        })) throw new Error('No se pudo cargar la dotación. Tu borrador se conserva. Vuelve a ingresar.');
         window.REPORTE_TURNO_CONFIG = { apiUrl: apiUrl, clave: clave || '', lideres: r.lideres || [], dotacion: r.dotacion || {}, ultimosParametros: r.ultimosParametros || null };
         var sel = $('inp-lider');
         if (sel && r.lideres && r.lideres.length) {
+          sel.disabled = false;
           var prev = state.lider;
           sel.innerHTML = '<option value="">Elige tu nombre</option>'
             + r.lideres.map(function (l) { return '<option value="' + esc(l) + '">' + esc(l) + '</option>'; }).join('');
@@ -3447,10 +3459,13 @@
         if (applyUltimosParametros(r.ultimosParametros)) saveState();
         renderAll();
         return r;
-      });
+      }).finally(function () { clearTimeout(timer); });
     },
     submitShiftReport: function (payload) {
       if (sending) return sending;
+      var validLeaders = (window.REPORTE_TURNO_CONFIG || {}).lideres || [];
+      if (!validLeaders.includes(state.lider) || (payload && payload.lider && payload.lider !== state.lider))
+        return Promise.reject(new Error('Selecciona un líder de la dotación vigente.'));
       var cfg = window.REPORTE_TURNO_CONFIG || {};
       var hasHttp = !!(cfg.apiUrl || new URLSearchParams(window.location.search).get('api'));
       var transport = hasHttp
@@ -3747,7 +3762,7 @@
 
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState !== 'visible' || draft) return;
-    state = loadState();
+    state = recoverLeader(loadState());
     renderAll();
     switchTab(state.activeTab);
   });
@@ -3789,7 +3804,9 @@
       validating = false;
       var msg = (err && err.message) ? err.message : 'PIN incorrecto. Intenta de nuevo.';
       if (/clave de planta incorrecta|clave incorrecta/i.test(msg)) msg = 'PIN incorrecto. Intenta de nuevo.';
-      try { localStorage.removeItem(CLAVE_KEY); } catch (e) {}
+      if (/PIN incorrecto/i.test(msg)) {
+        try { localStorage.removeItem(CLAVE_KEY); } catch (e) {}
+      } else if (/fetch|network|abort/i.test(msg)) msg = 'Sin conexión con planta. Tu borrador se conserva. Vuelve a ingresar.';
       showGate(msg);
     }
     function tryUnlock(clave) {
