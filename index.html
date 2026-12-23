@@ -1375,80 +1375,9 @@
       padding: 4px 6px;
     }
 
-    /* Pantalla de bloqueo con PIN */
-    .pin-gate {
-      position: fixed;
-      inset: 0;
-      z-index: 1000;
-      background: linear-gradient(180deg, #F2F2F2 0%, #E8F3EC 100%);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-    }
-    .pin-gate-card {
-      width: 100%;
-      max-width: 380px;
-      background: var(--white);
-      border-radius: var(--radius-lg);
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
-      padding: 28px 22px 22px;
-      display: flex;
-      flex-direction: column;
-      align-items: stretch;
-      gap: 14px;
-      text-align: center;
-    }
-    .pin-gate-logo {
-      height: 42px;
-      width: auto;
-      max-width: 200px;
-      margin: 0 auto 4px;
-      object-fit: contain;
-    }
-    .pin-gate-title {
-      margin: 0;
-      font-size: 21px;
-      line-height: 1.25;
-      font-weight: 700;
-      color: var(--brand-green-dark);
-    }
-    .pin-gate-sub {
-      margin: -6px 0 4px;
-      font-size: 14px;
-      color: var(--muted);
-    }
-    .pin-gate-form { display: flex; flex-direction: column; gap: 10px; }
-    .pin-gate-input {
-      width: 100%;
-      min-height: 64px;
-      font-size: 30px;
-      font-weight: 700;
-      letter-spacing: 0.25em;
-      text-align: center;
-      border: 2px solid var(--border-strong);
-      border-radius: var(--radius-md);
-      background: var(--bg-input);
-      padding: 8px 12px;
-    }
-    .pin-gate-input:focus { outline: none; border-color: var(--brand-green); background: var(--white); }
-    .pin-gate-btn { min-height: 54px; font-size: 17px; font-weight: 700; width: 100%; }
-    .pin-gate-error { min-height: 20px; font-size: 14px; font-weight: 600; color: var(--err-text); }
   </style>
 </head>
 <body>
-  <div class="pin-gate" id="pin-gate" role="dialog" aria-modal="true" aria-labelledby="pin-gate-title">
-    <form class="pin-gate-card" id="pin-gate-form" novalidate>
-      <img class="pin-gate-logo" id="pin-gate-logo" alt="Recupac">
-      <h1 class="pin-gate-title" id="pin-gate-title">Reporte de Turno — Planta San Bernardo</h1>
-      <p class="pin-gate-sub">Ingresa el PIN de planta para continuar</p>
-      <div class="pin-gate-form">
-        <input class="pin-gate-input tabular" id="pin-gate-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="12" autocomplete="off" enterkeyhint="go" placeholder="PIN de planta" aria-label="PIN de planta">
-        <button type="submit" class="btn-primary pin-gate-btn" id="pin-gate-btn">Entrar</button>
-      </div>
-      <div id="pin-gate-error" class="pin-gate-error" role="alert"></div>
-    </form>
-  </div>
   <div class="app-shell">
     <header class="top-bar">
       <div class="brand-block">
@@ -1461,6 +1390,10 @@
     </header>
 
     <main class="main-content">
+      <div id="connection" class="alert-strip" role="status">
+        <span class="alert-body" id="connection-text">Cargando la dotación del turno…</span>
+        <button type="button" class="alert-action" id="retry-config" hidden>Reintentar</button>
+      </div>
       <section class="view-panel" id="view-fallas" aria-label="Bitácora de detenciones">
         <div class="page-header">
           <h1 class="page-title">Detenciones del turno</h1>
@@ -2042,11 +1975,14 @@
   }
 
   function tzOffsetMinutes(utcMs, tz) {
-    var parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'longOffset' }).formatToParts(new Date(utcMs));
-    var off = (parts.filter(function (p) { return p.type === 'timeZoneName'; })[0] || {}).value || 'GMT+00:00';
-    var m = /GMT([+-])(\d{2}):(\d{2})/.exec(off);
-    if (!m) return 0;
-    return (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3]));
+    // También en Android sin soporte para timeZoneName longOffset.
+    var local = {};
+    new Intl.DateTimeFormat('en-US', {timeZone:tz, year:'numeric', month:'2-digit', day:'2-digit',
+      hour:'2-digit', minute:'2-digit', hourCycle:'h23', hour12:false}).formatToParts(new Date(utcMs))
+      .forEach(function (part) { if (part.type !== 'literal') local[part.type] = Number(part.value); });
+    var ms = Date.UTC(local.year, local.month - 1, local.day, local.hour % 24, local.minute);
+    return Math.round((ms - utcMs) / 60000);
+
   }
 
   /* Resuelve el offset real de America/Santiago (incluyendo cambios de hora de abril y septiembre). */
@@ -2290,6 +2226,7 @@
     state.detenciones.forEach(function (s) {
       if (!s.end) return;
       var r = interval(s.start, s.end, state.fecha, state.turno);
+      if (!BY_CODE[s.code]) err('Revisa el equipo de la detención de las ' + s.start + '.', 'fallas');
       var name = BY_CODE[s.code] ? BY_CODE[s.code].name : s.code;
       if (!r.valid) { err(name + ': ' + r.msg, 'fallas'); return; }
       if (r.outside) warn(name + ' (' + s.start + ' a ' + s.end + ') queda fuera del horario del turno.', 'fallas');
@@ -2576,7 +2513,7 @@
       return;
     }
     stops.forEach(function (s) {
-      var eq = RT.BY_CODE[s.code];
+      var eq = RT.BY_CODE[s.code] || {name: s.code || 'Equipo por revisar', sub:'Revisa el equipo'};
       var r = s.end ? RT.interval(s.start, s.end, state.fecha, state.turno) : null;
       var card = document.createElement('article');
       card.className = 'stop-item' + (s.end ? '' : ' open-stop');
@@ -2885,7 +2822,8 @@
     $('tons-kg-sub').textContent = fmtInt(t * 1000) + ' kg';
     renderSubproductos();
     renderParametros();
-    ['inp-lider', 'inp-fecha'].forEach(function (id) { $(id).disabled = state.submitted; });
+    $('inp-fecha').disabled = state.submitted;
+    $('inp-lider').disabled = state.submitted || !(window.REPORTE_TURNO_CONFIG || {}).lideres;
     document.querySelectorAll('#view-produccion .step-btn').forEach(function (b) { b.disabled = state.submitted; });
   }
 
@@ -2991,7 +2929,8 @@
     $('chk-saliente').checked = state.chkSaliente;
     $('chk-entrante').checked = state.chkEntrante;
     $('confirm-checks-panel').hidden = state.submitted;
-    $('btn-submit-report').disabled = v.errors.length > 0;
+    var leaders = (window.REPORTE_TURNO_CONFIG || {}).lideres || [];
+    $('btn-submit-report').disabled = v.errors.length > 0 || leaders.indexOf(state.lider) < 0;
     $('submitted-receipt-slot').innerHTML = state.submitted
       ? '<div class="locked-banner"><span class="alert-heading">Reporte enviado y cerrado</span>'
         + '<span class="receipt-code">' + esc(state.receiptId) + '</span>'
@@ -2999,7 +2938,8 @@
         + '<button type="button" class="btn-primary" id="btn-new-shift">Empezar otro turno</button></div>' : '';
     var nb = $('btn-new-shift');
     if (nb) nb.addEventListener('click', resetDraft);
-    $('json-payload-preview').textContent = JSON.stringify(RT.buildPayload(state), null, 2);
+    // Un borrador incompleto no tiene aún marcas de tiempo válidas para el envío.
+    $('json-payload-preview').textContent = v.errors.length ? '' : JSON.stringify(RT.buildPayload(state), null, 2);
   }
 
   function renderAll() {
@@ -3435,7 +3375,6 @@
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({
         action: 'submit',
-        clave: cfg.clave || '',
         payload: bundle.payload,
         fotos: bundle.fotos
       })
@@ -3454,21 +3393,21 @@
     getPhotos: function () { return packPhotos(state); },
     getSubmitBundle: function () { return { payload: RT.buildPayload(state), fotos: packPhotos(state) }; },
     validate: function () { return RT.validate(state); },
-    loadServerConfig: function (apiUrl, clave) {
+    loadServerConfig: function (apiUrl) {
       var controller = new AbortController();
       var timer = setTimeout(function () { controller.abort(); }, 25000);
       return fetch(apiUrl, {
         signal: controller.signal,
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'config', clave: clave || '' })
+        body: JSON.stringify({ action: 'config' })
       }).then(function (res) { return res.json(); }).then(function (r) {
         if (!r || !r.ok) throw new Error((r && r.error) || 'No se pudo cargar la dotación. Vuelve a ingresar.');
         if (!Array.isArray(r.lideres) || !r.lideres.length || !r.lideres.every(function (l) {
           return typeof l === 'string' && l.trim() && !/demo/i.test(l) && r.dotacion &&
             Array.isArray(r.dotacion[l]) && r.dotacion[l].length;
         })) throw new Error('No se pudo cargar la dotación. Tu borrador se conserva. Vuelve a ingresar.');
-        window.REPORTE_TURNO_CONFIG = { apiUrl: apiUrl, clave: clave || '', lideres: r.lideres || [], dotacion: r.dotacion || {}, ultimosParametros: r.ultimosParametros || null };
+        window.REPORTE_TURNO_CONFIG = { apiUrl: apiUrl, lideres: r.lideres || [], dotacion: r.dotacion || {}, ultimosParametros: r.ultimosParametros || null };
         var sel = $('inp-lider');
         if (sel && r.lideres && r.lideres.length) {
           sel.disabled = false;
@@ -3801,79 +3740,27 @@
     switchTab(state.activeTab);
   });
 
+  function connectPlant() {
+    var retry = $('retry-config'), status = $('connection-text');
+    var url = (window.REPORTE_TURNO_CONFIG || {}).apiUrl;
+    retry.hidden = true;
+    status.textContent = 'Cargando la dotación del turno…';
+    return window.REPORTE_TURNO_ADAPTER.loadServerConfig(url).then(function () {
+      $('connection').hidden = true;
+    }).catch(function () {
+      status.textContent = 'No se pudo cargar la dotación. Tu borrador se conserva.';
+      retry.hidden = false;
+    });
+  }
+
+  try { localStorage.removeItem('recupac_sb_clave_planta'); } catch (e) {}
+  $('retry-config').addEventListener('click', connectPlant);
+  connectPlant();
   renderAll();
   switchTab(state.activeTab);
-  restorePhotos().then(renderAll);
-
-  (function initServerMode() {
-    var cfg = window.REPORTE_TURNO_CONFIG || {};
-    var apiUrl = cfg.apiUrl || new URLSearchParams(window.location.search).get('api') || '';
-    if (!apiUrl) return;
-    var CLAVE_KEY = 'recupac_sb_clave_planta';
-    var savedClave = '';
-    try { savedClave = localStorage.getItem(CLAVE_KEY) || ''; } catch (e) {}
-    var gate = $('pin-gate');
-    var input = $('pin-gate-input');
-    var btn = $('pin-gate-btn');
-    var errorBox = $('pin-gate-error');
-    var logo = $('pin-gate-logo');
-    var brand = document.querySelector('.brand-logo');
-    if (logo && brand) logo.src = brand.getAttribute('src') || '';
-    var validating = false;
-
-    function showGate(message) {
-      if (!gate) return;
-      gate.hidden = false;
-      document.body.style.overflow = 'hidden';
-      errorBox.textContent = message || '';
-      if (btn) { btn.disabled = false; btn.textContent = 'Entrar'; }
-      setTimeout(function () { if (input) input.focus(); }, 30);
-    }
-    function hideGate() {
-      if (!gate) return;
-      gate.hidden = true;
-      document.body.style.overflow = '';
-    }
-    function unlockError(err) {
-      validating = false;
-      var msg = (err && err.message) ? err.message : 'PIN incorrecto. Intenta de nuevo.';
-      if (/clave de planta incorrecta|clave incorrecta/i.test(msg)) msg = 'PIN incorrecto. Intenta de nuevo.';
-      if (/PIN incorrecto/i.test(msg)) {
-        try { localStorage.removeItem(CLAVE_KEY); } catch (e) {}
-      } else if (/fetch|network|abort/i.test(msg)) msg = 'Sin conexión con planta. Tu borrador se conserva. Vuelve a ingresar.';
-      showGate(msg);
-    }
-    function tryUnlock(clave) {
-      if (validating || !clave) return;
-      validating = true;
-      errorBox.textContent = '';
-      if (btn) { btn.disabled = true; btn.textContent = 'Validando...'; }
-      return window.REPORTE_TURNO_ADAPTER.loadServerConfig(apiUrl, clave).then(function () {
-        validating = false;
-        try { localStorage.setItem(CLAVE_KEY, clave); } catch (e) {}
-        hideGate();
-        if (input) input.value = '';
-        toast('Conectado a Planta San Bernardo');
-      }, function (err) {
-        unlockError(err);
-      });
-    }
-
-    showGate('');
-    if (savedClave) tryUnlock(savedClave);
-
-    var form = $('pin-gate-form');
-    if (form) form.addEventListener('submit', function (ev) {
-      ev.preventDefault();
-      var val = String(input ? input.value : '').trim();
-      if (!val) { errorBox.textContent = 'Ingresa el PIN de planta.'; if (input) input.focus(); return; }
-      tryUnlock(val);
-    });
-    if (input) input.addEventListener('input', function () {
-      input.value = input.value.replace(/\D+/g, '').slice(0, 12);
-      if (errorBox.textContent) errorBox.textContent = '';
-    });
-  })();
+  restorePhotos().then(renderAll).catch(function () {
+    toast('No se pudieron abrir las fotos. Revisa los adjuntos antes de enviar.');
+  });
 })();
 
   </script>
