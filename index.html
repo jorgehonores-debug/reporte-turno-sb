@@ -1553,6 +1553,7 @@
           <h2 class="panel-title">Parámetros de operación del turno <span class="req">*</span></h2>
           <p class="field-hint">Lecturas del HMI Lindner. Si no operó una parte o toda la línea, elige «No aplica».</p>
           <div id="params-suggest-slot"></div>
+          <button type="button" class="btn-secondary" id="restore-params" hidden>Recuperar valores del turno anterior</button>
           <button type="button" class="btn-master-na" id="btn-params-na">Máquina detenida todo el turno (Todo: No aplica)</button>
           <div id="params-origin-slot"></div>
           <div id="params-blocks-container"></div>
@@ -2739,9 +2740,25 @@
     return s;
   }
 
+  function updateParamSource() {
+    applyUltimosParametros((window.REPORTE_TURNO_CONFIG || {}).ultimosParametros);
+  }
+  function fullStopSaved() {
+    return state.detenciones.some(function (s) { return s.fullShift; });
+  }
   function applyUltimosParametros(u) {
+    if (state.submitted || fullStopSaved()) return false;
+    var target = state.fecha + '|' + state.turno;
+    if (u && u.fecha && u.turno && u.fecha + '|' + u.turno >= target) return false;
     if (!u || typeof u !== 'object') return false;
     state.parametros = state.parametros || {};
+    var resetNA = !state.paramsNaExplicit && RT.tons(state) > 0 &&
+      RT.PARAM_KEYS.every(function (f) { return state.parametros[f.key] === 'No aplica'; });
+    if (resetNA && state._prevParametros) {
+      state.parametros = state._prevParametros;
+      delete state._prevParametros;
+      resetNA = false;
+    }
     var pre = {};
     var tiene = false;
     RT.PARAM_KEYS.forEach(function (f) {
@@ -2756,12 +2773,15 @@
     RT.PARAM_KEYS.forEach(function (f) {
       var cur = state.parametros[f.key];
       var vacio = cur === undefined || cur === null || String(cur).trim() === '';
-      if (vacio) {
+      var base = state.paramBase;
+      var inherited = base && base.valores && !state.paramConfirmados &&
+        (base.fecha !== u.fecha || base.turno !== u.turno) && cur === base.valores[f.key];
+      if (vacio || resetNA || inherited) {
         state.parametros[f.key] = pre[f.key] !== undefined ? pre[f.key] : 'No aplica';
         changed = true;
       }
     });
-    if (!changed) return false;
+    if (!changed && state.paramBase && state.paramBase.fecha === u.fecha && state.paramBase.turno === u.turno && state.paramBase.valores) return false;
     var valores = {};
     RT.PARAM_KEYS.forEach(function (f) {
       valores[f.key] = pre[f.key] !== undefined ? pre[f.key] : 'No aplica';
@@ -2776,7 +2796,8 @@
     var allNa = RT.PARAM_KEYS.every(function (f) { return params[f.key] === 'No aplica'; });
     var btnNa = $('btn-params-na');
     btnNa.classList.toggle('active', allNa);
-    btnNa.disabled = state.submitted;
+    btnNa.disabled = state.submitted || fullStopSaved();
+    $('restore-params').hidden = !!(state.submitted || fullStopSaved() || !state.paramBase || !state.paramBase.valores);
 
     var sinProd = /Sin Producción/i.test(state.tipoFardo);
     var t = RT.tons(state);
@@ -2849,7 +2870,7 @@
       ['A', 'Turno A', '07:00 a 15:00'],
       ['B', 'Turno B', '14:00 a 22:00'],
       ['C', 'Turno C', '21:40 a 07:00']
-    ], state.turno, function (v) { state.turno = v; refresh(); });
+    ], state.turno, function (v) { state.turno = v; updateParamSource(); refresh(); });
     var win = RT.shiftWindow(state.fecha, state.turno);
     $('turno-window-hint').textContent = 'Horario: ' + RT.VISUAL_SHIFT_HOURS[state.turno]
       + (win.minutes === 0 ? ' (OEE: sin turno programado este día)' : '')
@@ -3058,11 +3079,6 @@
     var oeeWin = RT.oeeScheduleWindow(state.fecha, state.turno);
     var startStr = oeeWin.minutes > 0 ? oeeWin.startStr : (state.turno === 'A' ? '07:00' : (state.turno === 'B' ? '14:00' : '21:40'));
     var endStr = oeeWin.minutes > 0 ? oeeWin.endStr : (state.turno === 'A' ? '14:00' : (state.turno === 'B' ? '21:40' : '07:00'));
-    state._prevParametros = Object.assign({}, state.parametros || {});
-    state.parametros = state.parametros || {};
-    RT.PARAM_KEYS.forEach(function (f) { state.parametros[f.key] = 'No aplica'; });
-    saveState();
-
     draft = {
       uid: uid(), codes: [], items: {}, zone: 'LINDNER', start: startStr, end: endStr,
       grupoId: uid(), fullShift: true, solucion: 'Línea detenida todo el turno.', fotoId: '', originalFoto: '',
@@ -3341,6 +3357,11 @@
     });
     if (draft.originalFoto && draft.originalFoto !== draft.fotoId) delPhoto(draft.originalFoto);
     state.detenciones = state.detenciones.filter(function (s) { return oldUids.indexOf(s.uid) < 0; });
+    if (draft.fullShift && draft.isNew) {
+      state._prevParametros = Object.assign({}, state.parametros);
+      RT.PARAM_KEYS.forEach(function (f) { state.parametros[f.key] = 'No aplica'; });
+      state.paramConfirmados = false;
+    }
     rows.forEach(function (r) { state.detenciones.push(r); });
     state.sinDetenciones = false;
     draft = null;
@@ -3556,7 +3577,9 @@
   }
 
   function markAllParamsNA() {
-    if (state.submitted) return;
+    if (state.submitted || fullStopSaved()) return;
+    state.paramsNaExplicit = true;
+    state.paramConfirmados = false;
     state.parametros = state.parametros || {};
     RT.PARAM_KEYS.forEach(function (f) { state.parametros[f.key] = 'No aplica'; });
     refresh();
@@ -3662,6 +3685,7 @@
     if (t.hasAttribute('data-param')) {
       state.parametros = state.parametros || {};
       state.parametros[t.getAttribute('data-param')] = t.value;
+      state.paramsNaExplicit = false;
       state.paramConfirmados = false;
       refresh();
     }
@@ -3671,6 +3695,7 @@
     el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' || el.type === 'date' ? 'change' : 'input', function () {
       if (state.submitted) return;
       state[k] = el.type === 'checkbox' ? el.checked : el.value;
+      if (k === 'fecha') updateParamSource();
       if (k === 'lider') syncRosterForLeader(state.lider);
       saveState();
       if (k === 'fecha' || k === 'lider') renderAll(); else { renderHeader(); renderEnviar(); }
@@ -3680,6 +3705,15 @@
     if (state.submitted) return;
     state.apoyos = state.apoyos || [];
     state.apoyos.push({ nombre: '', motivo: 'Personal de apoyo', detalle: '' });
+    refresh();
+  });
+  $('restore-params').addEventListener('click', function () {
+    if (state.submitted || fullStopSaved() || !state.paramBase) return;
+    if (!window.confirm('¿Reemplazar solo los parámetros por los de la referencia indicada?')) return;
+    state.parametros = Object.assign({}, state.paramBase.valores);
+    state.paramConfirmados = false;
+    state.paramsNaExplicit = false;
+    delete state._prevParametros;
     refresh();
   });
   $('btn-params-na').addEventListener('click', markAllParamsNA);
